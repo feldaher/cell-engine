@@ -6,6 +6,7 @@
 @group(1) @binding(1) var<uniform> bg: vec4f;
 @group(1) @binding(2) var gOpaque: texture_2d<f32>;
 @group(1) @binding(3) var gJelly: texture_2d<f32>;
+@group(1) @binding(4) var gSection: texture_2d<f32>;
 
 struct VOut { @builtin(position) clip: vec4f, @location(0) uv: vec2f };
 
@@ -21,6 +22,11 @@ struct VOut { @builtin(position) clip: vec4f, @location(0) uv: vec2f };
 fn gOpaqueAt(px: vec2i) -> vec4f { return textureLoad(gOpaque, px, 0); }
 /** The same for the front-most jelly surface: GID_SKIN, or GID_SECTION + material on a cut face. */
 fn gJellyAt(px: vec2i) -> vec4f { return textureLoad(gJelly, px, 0); }
+/**
+ * v0.7.0: where the front-most jelly surface is on a knife face, and how old that face is: (s, t, age, 1), with s, t
+ * in rest units in the face's frame (sectionFrame) and the age in FrameOptions.time units; 0 off a knife face.
+ */
+fn gSectionAt(px: vec2i) -> vec4f { return textureLoad(gSection, px, 0); }
 fn gLayerAt(layer: u32, px: vec2i) -> vec4f { if (layer == 0u) { return gOpaqueAt(px); } return gJellyAt(px); }
 /** The unit view-space normal of a G-buffer texel (it faces the camera, so z ≥ 0). */
 fn viewNormal(g: vec4f) -> vec3f { return vec3f(g.xy, sqrt(max(0.0, 1.0 - dot(g.xy, g.xy)))); }

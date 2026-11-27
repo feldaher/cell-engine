@@ -2,8 +2,12 @@ import { loadFeature, describeFeature } from '@amiceli/vitest-cucumber';
 import { expect } from 'vitest';
 import { hexToLinear, linearToHex, packPalette, PALETTE, type Variety } from '../src/render/palette';
 import { hiddenMask, isHiddenIn, packPrimitives, type BodyPart } from '../src/render/primitives';
-import { COMPOSITE_HOOK_DEFAULT, composeCompositeHook, composeShaderPrelude, gbufferIds, ORGANELLE_HOOKS, wgslConstants } from '../src/render/wgsl';
-import { Prim, PRIM_STRIDE, type Primitive } from '../src/contracts';
+import commonWgsl from '../src/render/shaders/common.wgsl?raw';
+import jellyWgsl from '../src/render/shaders/jelly.wgsl?raw';
+import blitWgsl from '../src/render/shaders/blit.wgsl?raw';
+import { PlaneClock } from '../src/render/planeClock';
+import { COMPOSITE_HOOK_DEFAULT, composeCompositeHook, sectionCoords, sectionFrame, composeShaderPrelude, gbufferIds, ORGANELLE_HOOKS, wgslConstants } from '../src/render/wgsl';
+import { Prim, PRIM_STRIDE, type Plane, type Primitive, type Vec3 } from '../src/contracts';
 
 const feature = await loadFeature('features/render.feature');
 
@@ -137,6 +141,68 @@ describeFeature(feature, ({ Scenario }) => {
     Then("the app's alpha hook is used and no default alpha is added", () => {
       expect(s).toContain('return 0.5;');
       expect(s.split('fn hookCompositeAlpha(').length - 1).toBe(1);
+    });
+  });
+
+  Scenario('The renderer remembers when each cut plane first appeared', ({ Given, When, Then, And }) => {
+    const A: Plane = { n: [1, 0, 0], d: 0.5 }, B: Plane = { n: [0, 0.6, 0.8], d: -1.25 };
+    let clock: PlaneClock, t: number[] = [];
+    Given('a plane clock', () => { clock = new PlaneClock(); });
+    When('a piece bounded by plane A is stamped at time 1', () => { t = clock.stamp([A], 1); });
+    Then("plane A's time is 1", () => expect(t).toEqual([1]));
+    When('its two children, bounded by A and by A and a new plane B, are stamped at time 3', () => {
+      // a cut copies its planes into new objects, so they match by value
+      t = [...clock.stamp([{ n: [...A.n], d: A.d }], 3), ...clock.stamp([{ ...A }, { ...B }], 3)];
+    });
+    Then('A keeps time 1 and B gets time 3', () => expect(t).toEqual([1, 1, 3]));
+    When('no live piece is bounded by B and the frame keeps only A', () => clock.keep([[A]]));
+    And('a piece bounded by A and B is stamped at time 9', () => { t = clock.stamp([A, B], 9); });
+    Then('A keeps time 1 and B is new, at time 9', () => expect(t).toEqual([1, 9]));
+  });
+
+  Scenario('A cut face has its own frame, the same in TypeScript and in WGSL', ({ Given, Then, And }) => {
+    const k = 1 / Math.hypot(0.3, 0.5, 0.8);
+    const tilted: Plane = { n: [0.3 * k, 0.5 * k, 0.8 * k], d: 0.7 }, level: Plane = { n: [0, 1, 0], d: 2 };
+    const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    Given('a tilted plane and a level plane', () => {});
+    Then('each section frame is orthonormal and its origin lies on its plane', () => {
+      for (const pl of [tilted, level]) {
+        const f = sectionFrame(pl);
+        for (const [a, b, want] of [[f.u, f.u, 1], [f.v, f.v, 1], [f.n, f.n, 1], [f.u, f.v, 0], [f.u, f.n, 0], [f.v, f.n, 0]] as const) expect(dot(a, b)).toBeCloseTo(want, 9);
+        expect(dot(pl.n, f.o)).toBeCloseTo(pl.d, 9);
+      }
+    });
+    And('a point placed at (s, t) in the frame reads back as (s, t)', () => {
+      const f = sectionFrame(tilted), [s, t] = [1.25, -0.4];
+      const p = [0, 1, 2].map((i) => f.o[i] + f.u[i] * s + f.v[i] * t) as Vec3;
+      const [s2, t2] = sectionCoords(tilted, p);
+      expect(s2).toBeCloseTo(s, 9); expect(t2).toBeCloseTo(t, 9);
+    });
+    And('on the level plane v points to −z', () => {
+      const v = sectionFrame(level).v;
+      expect(v[0]).toBeCloseTo(0, 9); expect(v[1]).toBeCloseTo(0, 9); expect(v[2]).toBeCloseTo(-1, 9);
+    });
+    And("common.wgsl's sectionCoords uses the same up vectors and the same threshold", () => {
+      const w = commonWgsl, at = w.indexOf('fn sectionCoords(');
+      const fn = w.slice(at, w.indexOf('\n}', at));
+      expect(fn).toContain('abs(n.y) > 0.95');
+      expect(fn).toContain('vec3f(0.0, 0.0, -1.0)');
+      expect(fn).toContain('vec3f(0.0, 1.0, 0.0)');
+      expect(fn).toContain('cross(v, n)');
+    });
+  });
+
+  Scenario('The composite can read where and how old a cut face is', ({ Then, And }) => {
+    const read = (f: string) => ({ 'blit.wgsl': blitWgsl, 'jelly.wgsl': jellyWgsl, 'common.wgsl': commonWgsl })[f]!;
+    Then('the composite module defines gSectionAt', () => expect(read('blit.wgsl')).toMatch(/fn gSectionAt\(px: vec2i\) -> vec4f/));
+    And("the jelly shader writes a third target, with the face's coordinates and age", () => {
+      const j = read('jelly.wgsl');
+      expect(j).toMatch(/@location\(2\) s: vec4f/);
+      expect(j).toContain('sectionCoords(');
+      expect(j).toContain('piece.born');
+    });
+    And("the piece uniform carries each plane's time after its count", () => {
+      expect(read('common.wgsl')).toMatch(/struct PieceU \{ planes: array<vec4f, 8>, info: vec4f, born: array<vec4f, 2> \}/);
     });
   });
 });

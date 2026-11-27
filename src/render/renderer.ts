@@ -10,6 +10,7 @@
 import type { Piece, SkinMesh, WorldMesh } from '../contracts';
 import { lookAt, mul, ortho, perspective, type M4 } from '../math/mat4';
 import { PALETTE } from './palette';
+import { PlaneClock } from './planeClock';
 import { composeCompositeHook, composeShaderPrelude } from './wgsl';
 import commonWgsl from './shaders/common.wgsl?raw';
 import shadowWgsl from './shaders/shadowmaps.wgsl?raw';
@@ -137,6 +138,9 @@ export class Renderer {
   private backDepth!: GPUTexture;
   private gOpaque!: GPUTexture;
   private gJelly!: GPUTexture;
+  /** v0.7.0: the front-most jelly surface's knife-face coordinates and age (jelly.wgsl, blit.wgsl gSectionAt). */
+  private gSection!: GPUTexture;
+  private planeClock = new PlaneClock();
 
   private gFrame!: GPUBindGroup;
   private gShadow: GPUBindGroup;
@@ -205,6 +209,7 @@ export class Renderer {
       { binding: 1, visibility: FR, buffer: {} },
       { binding: 2, visibility: FR, texture: { sampleType: 'unfilterable-float' } },
       { binding: 3, visibility: FR, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 4, visibility: FR, texture: { sampleType: 'unfilterable-float' } },
     ] });
 
     const mod = (code: string) => d.createShaderModule({ code });
@@ -260,7 +265,7 @@ export class Renderer {
     this.pJelly = d.createRenderPipeline({
       layout: layout(this.bglFrame, this.bglShadow, this.bglPiece, this.bglScreen),
       vertex: { module: jellyMod, entryPoint: 'vs', buffers: skinBuffers },
-      fragment: { module: jellyMod, entryPoint: 'fs', targets: hdrTarget },
+      fragment: { module: jellyMod, entryPoint: 'fs', targets: [...hdrTarget, { format: GBUF }] },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: { format: DEPTH, depthWriteEnabled: false, depthCompare: 'less' },
     });
@@ -321,7 +326,7 @@ export class Renderer {
     if (w === this.width && h === this.height) return;
     this.width = w; this.height = h;
     this.canvas.width = w; this.canvas.height = h;
-    for (const t of [this.sceneColor, this.accum, this.sceneDepth, this.backDepth, this.gOpaque, this.gJelly]) t?.destroy();
+    for (const t of [this.sceneColor, this.accum, this.sceneDepth, this.backDepth, this.gOpaque, this.gJelly, this.gSection]) t?.destroy();
     const d = this.device, T = GPUTextureUsage;
     this.sceneColor = d.createTexture({ size: [w, h], format: HDR, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING | T.COPY_SRC | T.COPY_DST });
     this.accum = d.createTexture({ size: [w, h], format: HDR, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING | T.COPY_SRC | T.COPY_DST });
@@ -329,6 +334,7 @@ export class Renderer {
     this.backDepth = d.createTexture({ size: [w, h], format: DEPTH, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
     this.gOpaque = d.createTexture({ size: [w, h], format: GBUF, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
     this.gJelly = d.createTexture({ size: [w, h], format: GBUF, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
+    this.gSection = d.createTexture({ size: [w, h], format: GBUF, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
     const lin = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.gScreen = d.createBindGroup({ layout: this.bglScreen, entries: [
       { binding: 0, resource: this.sceneColor.createView() },
@@ -341,6 +347,7 @@ export class Renderer {
       { binding: 1, resource: { buffer: this.blitBuf } },
       { binding: 2, resource: this.gOpaque.createView() },
       { binding: 3, resource: this.gJelly.createView() },
+      { binding: 4, resource: this.gSection.createView() },
     ] });
   }
 
@@ -375,7 +382,8 @@ export class Renderer {
   private destroyMesh(m: GpuMesh) { m.dyn.destroy(); m.rest.destroy(); m.idx.destroy(); }
 
   /** Creates GPU state for new pieces, frees removed ones and uploads current positions. */
-  syncPieces(pieces: Piece[], showMesh: boolean) {
+  /** `time`: the frame time a new cut plane is stamped with (FrameOptions.time; render passes it). */
+  syncPieces(pieces: Piece[], showMesh: boolean, time = 0) {
     const live = new Set(pieces);
     for (const [p, g] of this.pieces) {
       if (live.has(p)) continue;
@@ -387,10 +395,12 @@ export class Renderer {
       let g = this.pieces.get(p);
       if (!g) {
         const d = this.device;
-        const uniform = d.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-        const u = new Float32Array(36);
-        p.planes.slice(0, 8).forEach((pl, i) => { u.set(pl.n, 4 * i); u[4 * i + 3] = pl.d; });
-        u[32] = Math.min(8, p.planes.length);
+        // PieceU: planes[8], info (x = plane count), born[2] (when each plane first appeared, v0.7.0)
+        const uniform = d.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const u = new Float32Array(44), planes = p.planes.slice(0, 8);
+        planes.forEach((pl, i) => { u.set(pl.n, 4 * i); u[4 * i + 3] = pl.d; });
+        u[32] = planes.length;
+        u.set(this.planeClock.stamp(planes, time), 36);
         d.queue.writeBuffer(uniform, 0, u);
         const simPos = d.createBuffer({ size: p.sim.pos.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
         const edges = d.createBuffer({ size: p.sim.edges.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
@@ -439,7 +449,8 @@ export class Renderer {
     const { proj, view, viewProj } = this.cameraMatrices(cam);
     this.view = view; this.viewProj = viewProj;
     const d = this.device, q = d.queue;
-    this.syncPieces(pieces, opt.showMesh);
+    this.syncPieces(pieces, opt.showMesh, opt.time);
+    this.planeClock.keep(pieces.map((p) => p.planes));
     this.syncKnife(opt.knife);
 
     // Lights: an orthographic key light and a bottom-up floor camera, both centred on the target.
@@ -520,7 +531,10 @@ export class Renderer {
     enc.copyTextureToTexture({ texture: this.sceneColor }, { texture: this.accum }, [this.width, this.height]);
 
     // Jelly, back to front; each piece refracts everything drawn before it, and the nearest ends up in gJelly.
-    enc.beginRenderPass({ colorAttachments: [{ view: this.gJelly.createView(), clearValue: G_EMPTY, loadOp: 'clear', storeOp: 'store' }] }).end();
+    enc.beginRenderPass({ colorAttachments: [
+      { view: this.gJelly.createView(), clearValue: G_EMPTY, loadOp: 'clear', storeOp: 'store' },
+      { view: this.gSection.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+    ] }).end();
     const eye = cam.eye;
     const order = gps
       .map((g) => ({ g, d: dist2(centroid(g.piece.sim.pos), eye) }))
@@ -532,6 +546,7 @@ export class Renderer {
         colorAttachments: [
           { view: this.accum.createView(), loadOp: 'load', storeOp: 'store' },
           { view: this.gJelly.createView(), loadOp: 'load', storeOp: 'store' },
+          { view: this.gSection.createView(), loadOp: 'load', storeOp: 'store' },
         ],
         depthStencilAttachment: { view: this.sceneDepth.createView(), depthReadOnly: true },
       });

@@ -2,6 +2,9 @@
 // thickness of jelly along the view ray, absorbs it (Beer–Lambert), adds milky
 // scattering, a thin-edge back glow, Fresnel reflections and GGX highlights.
 // Knife faces show a stained section of whatever organelle lies in the plane.
+// v0.7.0: a third target, gSection, holds a knife face's coordinates in its plane's frame and its age.
+
+struct JellyOut { @location(0) c: vec4f, @location(1) g: vec4f, @location(2) s: vec4f };
 
 @group(2) @binding(0) var<uniform> piece: PieceU;
 
@@ -30,7 +33,7 @@ struct VOut {
   return o;
 }
 
-@fragment fn fs(in: VOut) -> SceneOut {
+@fragment fn fs(in: VOut) -> JellyOut {
   let N = normalize(in.nrm);
   let V = normalize(F.camPos.xyz - in.world);
   let L = F.lightDir.xyz;
@@ -68,6 +71,7 @@ struct VOut {
   c += scat.rgb * (1.0 - smoothstep(0.0, 1.4, thick)) * back * 0.35 * (1.0 - emissive);
 
   var gid = GID_SKIN;
+  var sec = vec4f(0.0);
   var rough = 0.16;
   var f0 = 0.035;
   if (isCut) {
@@ -75,6 +79,15 @@ struct VOut {
     let s = sectionAt(in.rest);
     let m = s.x;
     gid = GID_SECTION + floor(m + 0.5);
+    // the face lies on one of the piece's planes: the nearest; where on it, and since when (render/planeClock.ts)
+    var best = 1e9;
+    var bi = 0u;
+    for (var i = 0u; i < u32(piece.info.x + 0.5); i++) {
+      let e = abs(dot(piece.planes[i].xyz, in.rest) - piece.planes[i].w);
+      if (e < best) { best = e; bi = i; }
+    }
+    let pl = piece.planes[bi];
+    sec = vec4f(sectionCoords(pl.xyz, pl.w, in.rest), F.params.x - piece.born[bi / 4u][bi % 4u], 1.0);
     if (m > 0.5) {
       let base = materialColor(m);
       let diff = 0.55 + 0.45 * max(dot(N, L), 0.0) * light;
@@ -114,5 +127,5 @@ struct VOut {
   c += vec3f(1.0, 0.98, 0.95) * ggx(N, V, L, rough) * 0.9 * sh;
   let fill = normalize(vec3f(0.7, 0.4, -0.6));
   c += vec3f(0.8, 0.85, 0.95) * ggx(N, V, fill, rough + 0.1) * 0.25;
-  return SceneOut(vec4f(c, 1.0), gbufTexel(in.world, N, gid));
+  return JellyOut(vec4f(c, 1.0), gbufTexel(in.world, N, gid), sec);
 }

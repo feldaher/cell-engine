@@ -20,7 +20,8 @@ struct Frame {
 // k = wall thickness, body part count, app[0], app[1]; m = app[2..5] (values the app's hooks read)
 struct Cell { k: vec4f, m: vec4f };
 struct Prim { h: vec4f, a: vec4f, b: vec4f };      // h = kind, material, R, r; a.w = op; b.w = blend
-struct PieceU { planes: array<vec4f, 8>, info: vec4f };  // info.x = plane count
+// info.x = plane count; born[i / 4][i % 4] = the frame time plane i first appeared (v0.7.0, render/planeClock.ts)
+struct PieceU { planes: array<vec4f, 8>, info: vec4f, born: array<vec4f, 2> };
 
 @group(0) @binding(0) var<uniform> F: Frame;
 @group(0) @binding(1) var<uniform> cell: Cell;
@@ -30,6 +31,16 @@ const PI = 3.14159265;
 
 // The scene passes write their colour and a G-buffer texel (v0.5.0): view-space normal xy, linear view depth, id.
 struct SceneOut { @location(0) c: vec4f, @location(1) g: vec4f };
+/** Where a rest-space point lies in a cut face's frame (render/wgsl.ts sectionFrame, the same formula): (s, t). */
+fn sectionCoords(n: vec3f, d: f32, p: vec3f) -> vec2f {
+  var up = vec3f(0.0, 1.0, 0.0);
+  if (abs(n.y) > 0.95) { up = vec3f(0.0, 0.0, -1.0); }
+  let v = normalize(up - dot(up, n) * n);
+  let u = cross(v, n);
+  let q = p - n * d;
+  return vec2f(dot(q, u), dot(q, v));
+}
+
 fn gbufTexel(world: vec3f, N: vec3f, id: f32) -> vec4f {
   let n = normalize((F.view * vec4f(N, 0.0)).xyz);
   return vec4f(n.xy, -(F.view * vec4f(world, 1.0)).z, id);

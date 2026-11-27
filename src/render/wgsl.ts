@@ -2,6 +2,8 @@
 // shaders call. An app defines any subset of the hooks; the rest keep the defaults below.
 // The composite hook (v0.5.0) is composed separately: it goes only into the composite module.
 
+import type { Plane, Vec3 } from '../contracts';
+
 /** "const K = v;" per entry, every value written as a WGSL float. */
 export function wgslConstants(c: Record<string, number>, header = ''): string {
   const f = (v: number) => (Number.isInteger(v) ? v.toFixed(1) : String(v));
@@ -62,4 +64,26 @@ export function composeShaderPrelude(o: PreludeOptions): string {
     + wgslConstants({ WALL_MAT: o.wallMaterial, SCAR_MAT: o.scarMaterial })
     + wgslConstants(Object.fromEntries(Object.entries(gbufferIds(o.materialSlots)).map(([k, v]) => [`GID_${k}`, v])))
     + app + '\n' + missing.join('\n') + '\n';
+}
+
+/**
+ * The frame of a cut face (v0.7.0), the one gSection's coordinates are in: origin n·d on the plane, v the world's up
+ * projected into it (−z when the plane is nearly level), u = v × n. common.wgsl's sectionCoords is the same formula.
+ */
+export function sectionFrame(plane: Plane): { o: Vec3; u: Vec3; v: Vec3; n: Vec3 } {
+  const l = Math.hypot(plane.n[0], plane.n[1], plane.n[2]);
+  const n: Vec3 = [plane.n[0] / l, plane.n[1] / l, plane.n[2] / l];
+  const up: Vec3 = Math.abs(n[1]) > 0.95 ? [0, 0, -1] : [0, 1, 0];
+  const k = up[0] * n[0] + up[1] * n[1] + up[2] * n[2];
+  const w: Vec3 = [up[0] - k * n[0], up[1] - k * n[1], up[2] - k * n[2]];
+  const wl = Math.hypot(w[0], w[1], w[2]);
+  const v: Vec3 = [w[0] / wl, w[1] / wl, w[2] / wl];
+  const u: Vec3 = [v[1] * n[2] - v[2] * n[1], v[2] * n[0] - v[0] * n[2], v[0] * n[1] - v[1] * n[0]];
+  return { o: [n[0] * plane.d, n[1] * plane.d, n[2] * plane.d], u, v, n };
+}
+
+/** Where a rest-space point lies in a cut face's frame: (s, t) along u and v. */
+export function sectionCoords(plane: Plane, p: Vec3): [number, number] {
+  const f = sectionFrame(plane), q = [p[0] - f.o[0], p[1] - f.o[1], p[2] - f.o[2]];
+  return [q[0] * f.u[0] + q[1] * f.u[1] + q[2] * f.u[2], q[0] * f.v[0] + q[1] * f.v[1] + q[2] * f.v[2]];
 }

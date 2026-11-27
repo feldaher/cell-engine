@@ -54,3 +54,25 @@ Feature: The pure parts of the jelly renderer
     Then it defines hookCompositeAlpha once and it returns 1
     When the composite hook is composed with an app alpha hook as well
     Then the app's alpha hook is used and no default alpha is added
+
+  Scenario: The renderer remembers when each cut plane first appeared
+    Given a plane clock
+    When a piece bounded by plane A is stamped at time 1
+    Then plane A's time is 1
+    When its two children, bounded by A and by A and a new plane B, are stamped at time 3
+    Then A keeps time 1 and B gets time 3
+    When no live piece is bounded by B and the frame keeps only A
+    And a piece bounded by A and B is stamped at time 9
+    Then A keeps time 1 and B is new, at time 9
+
+  Scenario: A cut face has its own frame, the same in TypeScript and in WGSL
+    Given a tilted plane and a level plane
+    Then each section frame is orthonormal and its origin lies on its plane
+    And a point placed at (s, t) in the frame reads back as (s, t)
+    And on the level plane v points to −z
+    And common.wgsl's sectionCoords uses the same up vectors and the same threshold
+
+  Scenario: The composite can read where and how old a cut face is
+    Then the composite module defines gSectionAt
+    And the jelly shader writes a third target, with the face's coordinates and age
+    And the piece uniform carries each plane's time after its count
